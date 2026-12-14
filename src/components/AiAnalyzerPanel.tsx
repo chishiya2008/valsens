@@ -55,6 +55,67 @@ export const AiAnalyzerPanel: React.FC<AiAnalyzerPanelProps> = ({
     e.target.value = '';
   };
 
+  const buildLocalTelemetryFallback = (): AiAnalysisResult => {
+    const avgOf = (vals: number[]) =>
+      vals.length > 0 ? vals.reduce((a, b) => a + b, 0) / vals.length : 0;
+
+    const latest = matchingDrills[0];
+    const ts = latest?.telemetrySummary;
+    const overshootAvg = Math.round(avgOf(matchingDrills.map((d) => d.overshootPct)));
+    const undershootAvg = Math.round(avgOf(matchingDrills.map((d) => d.undershootPct)));
+    const hsAvg = Math.round(avgOf(matchingDrills.map((d) => d.headshotPct)));
+
+    let tendency: AiAnalysisResult['tendency'] = 'Optimale';
+    let sensFactor = 1.0;
+    if (overshootAvg > 28 && overshootAvg > undershootAvg + 8) {
+      tendency = 'Trop rapide';
+      sensFactor = 0.92;
+    } else if (undershootAvg > 28 && undershootAvg > overshootAvg + 8) {
+      tendency = 'Trop lente';
+      sensFactor = 1.08;
+    } else if (matchingDrills.length > 0 && avgOf(matchingDrills.map((d) => d.jitterPx)) > 16) {
+      tendency = 'Instable';
+      sensFactor = 0.95;
+    }
+
+    const recommendedSens =
+      Math.round(Math.max(0.05, Math.min(2.5, profile.valorantSens * sensFactor)) * 1000) / 1000;
+
+    return {
+      diagnosisTitle:
+        matchingDrills.length > 0
+          ? `Diagnostic local (${tendency}) — ${currentEdpi} eDPI`
+          : `Profil biomécanique de base — ${currentEdpi} eDPI`,
+      diagnosisSummary:
+        matchingDrills.length > 0
+          ? `Analyse calculée localement (hébergement statique sans serveur Node) sur ${matchingDrills.length} session(s) : ${hsAvg}% headshots, ${overshootAvg}% overshoot, ${undershootAvg}% undershoot.`
+          : `Analyse locale (sans serveur Node) pour ${profile.dpi} DPI × ${profile.valorantSens.toFixed(3)} (${currentCm} cm/360°, prise ${profile.gripStyle}). Lancez une session 3D pour affiner ce calcul.`,
+      preSpawnAnalysis: ts
+        ? `Placement initial moyen à ${ts.avgPreSpawnErrorDeg}° de la tête avant apparition, avec un biais vertical de ${ts.avgPreSpawnPitchBiasDeg > 0 ? '+' : ''}${ts.avgPreSpawnPitchBiasDeg}°. Gardez le viseur à hauteur de tête constante avant le spawn.`
+        : 'Aucune session enregistrée sur ce réglage pour mesurer le placement pré-apparition.',
+      mouseTrajectoryAnalysis: ts
+        ? `Temps de réaction initial moyen : ${ts.avgReactionLatencyMs} ms, pic à ${ts.avgPeakSpeedDegPerSec}°/s, rectitude de trajectoire ${ts.avgPathEfficiencyPct}% et overshoot moyen de ${ts.avgOvershootDeg}°.`
+        : 'Enregistrez une session dans l’arène 3D pour mesurer la vitesse, la rectitude et le freinage souris.',
+      shotPlacementAnalysis: ts
+        ? `Distance moyenne des tirs par rapport au centre de la tête : ${ts.avgHeadDistCm} cm (X: ${ts.avgShotYawBiasDeg > 0 ? '+' : ''}${ts.avgShotYawBiasDeg}°, Y: ${ts.avgShotPitchBiasDeg > 0 ? '+' : ''}${ts.avgShotPitchBiasDeg}°). Répartition : ${ts.shotBreakdown.head} tête(s), ${ts.shotBreakdown.body} corps, ${ts.shotBreakdown.cover} couvert, ${ts.shotBreakdown.miss} manqué(s).`
+        : 'Aucun tir enregistré pour cartographier la dispersion autour de la tête.',
+      tendency,
+      recommendedDpi: profile.dpi,
+      recommendedSens,
+      recommendedScopedSens: profile.scopedSens,
+      curveSuggestion:
+        tendency === 'Optimale'
+          ? 'Conservez une sensibilité linéaire 1:1 (Raw Input activé) pour figer la mémoire musculaire.'
+          : `Ajustement progressif vers ${recommendedSens.toFixed(3)} (${computeEdpi(profile.dpi, recommendedSens)} eDPI) ou activation de la courbe duel (-${profile.adaptiveDuelZonePct}% près de la tête).`,
+      trainingPlan: [
+        '5 min Micro-Headshots (10–18m) : viser uniquement le premier tir parfait sans tirer en mouvement.',
+        '5 min Duel Strafe (16m) : synchroniser counter-strafe et suivi souple sur Jett/Reyna/Omen.',
+        '5 min Flicks Larges : freiner le flick juste avant la tête sans dépassement.',
+      ],
+      generatedAt: new Date().toISOString(),
+    };
+  };
+
   const handleRunAnalysis = async () => {
     setLoading(true);
     setErrorMsg(null);
@@ -73,6 +134,13 @@ export const AiAnalyzerPanel: React.FC<AiAnalyzerPanelProps> = ({
         }),
       });
 
+      const contentType = res.headers.get('content-type') || '';
+      if (!contentType.includes('application/json')) {
+        // Static hosting (e.g. GitHub Pages) returns HTML 404 for /api/* routes
+        onSaveAnalysis(buildLocalTelemetryFallback());
+        return;
+      }
+
       const data = await res.json();
       if (!res.ok) {
         throw new Error(data?.error || 'Erreur serveur lors de l’analyse IA.');
@@ -84,9 +152,13 @@ export const AiAnalyzerPanel: React.FC<AiAnalyzerPanelProps> = ({
       };
       onSaveAnalysis(result);
     } catch (err) {
-      setErrorMsg(
-        err instanceof Error ? err.message : 'Impossible de joindre le service d’analyse IA.'
-      );
+      if (window.location.hostname.endsWith('github.io')) {
+        onSaveAnalysis(buildLocalTelemetryFallback());
+      } else {
+        setErrorMsg(
+          err instanceof Error ? err.message : 'Impossible de joindre le service d’analyse IA.'
+        );
+      }
     } finally {
       setLoading(false);
     }
